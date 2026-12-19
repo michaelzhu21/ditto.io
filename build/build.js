@@ -1,0 +1,142 @@
+// Builds ../data.js (window.DITTO) from the families in lib/.
+// Usage: node build.js [--report]
+const fs = require('fs');
+const path = require('path');
+const E = require('./lib/entities');
+require('./lib/world'); // places and people (adds entities + families)
+require('./lib/families2');
+require('./lib/families3');
+require('./lib/families4');
+require('./lib/families5');
+require('./lib/aliases');
+const { families } = require('./lib/families');
+
+const MIN = 200, MAX = 650;
+const REPORT = process.argv.includes('--report');
+
+// ---------- collect ----------
+const cands = [];
+for (const fam of families) {
+  let got;
+  try { got = fam.fn(); } catch (e) { console.error('family failed:', fam.name); throw e; }
+  for (const c of got) { c.fam = fam.name; cands.push(c); }
+}
+
+function hash(str) { let h = 2166136261; for (let k = 0; k < str.length; k++) { h ^= str.charCodeAt(k); h = Math.imul(h, 16777619); } return h >>> 0; }
+
+// ---------- filter + rank ----------
+const famStats = {};
+const kept = [];
+for (const c of cands) {
+  const ids = [...new Set(c.ids)];
+  const st = famStats[c.fam] = famStats[c.fam] || { cand: 0, small: 0, big: 0, kept: 0 };
+  st.cand++;
+  if (ids.length < MIN) { st.small++; continue; }
+  if (ids.length > (c.max || MAX)) { st.big++; continue; }
+  const sc = new Map(ids.map(i => [i, c.score(i)]));
+  const cmp = (a, b) => (sc.get(b) - sc.get(a)) || (E.list[b].pop - E.list[a].pop) || (E.list[a].n < E.list[b].n ? -1 : 1);
+  ids.sort(cmp);
+  // Below the top few, nudge scores by a small per-prompt amount so the middle tiers
+  // aren't the same order for every prompt.
+  for (const i of ids.slice(3)) sc.set(i, sc.get(i) + (hash(c.text + '|' + i) % 7) - 3);
+  const head = ids.slice(0, 3), tail = ids.slice(3).sort(cmp);
+  kept.push({ ...c, ids: head.concat(tail) });
+}
+
+// ---------- de-duplicate near-identical answer sets ----------
+const N = E.list.length, W = Math.ceil(N / 32);
+function bits(ids) { const b = new Uint32Array(W); for (const i of ids) b[i >> 5] |= 1 << (i & 31); return b; }
+function pc(x) { x -= (x >>> 1) & 0x55555555; x = (x & 0x33333333) + ((x >>> 2) & 0x33333333); return (((x + (x >>> 4)) & 0x0f0f0f0f) * 0x01010101) >>> 24; }
+function inter(a, b) { let n = 0; for (let k = 0; k < W; k++) { const v = a[k] & b[k]; if (v) n += pc(v); } return n; }
+const FAMILY_PRIORITY = ['learns', 'beats-famous', 'weak-to', 'resists', 'hits-type', 'type-union', 'type-triangle', 'moveset', 'learns-any', 'learns-offtype',
+  'learns-group', 'move-se', 'move-props', 'move-type', 'stats', 'regional-dex', 'wild', 'gens', 'evolution', 'dexnum', 'names', 'type-shape', 'walls-famous',
+  'learns-type', 'egg', 'color', 'shape', 'misc-dex', 'abilities', 'ability-holders', 'items', 'places', 'people', 'mixed'];
+const prio = f => { const i = FAMILY_PRIORITY.indexOf(f); return i < 0 ? 99 : i; };
+kept.sort((a, b) => prio(a.fam) - prio(b.fam));
+const final = [];
+const finalBits = [];
+let dupes = 0;
+for (const c of kept) {
+  const b = bits(c.ids);
+  let dup = false;
+  for (let k = 0; k < final.length; k++) {
+    const o = final[k];
+    if (Math.abs(o.ids.length - c.ids.length) > 0.12 * Math.max(o.ids.length, c.ids.length)) continue;
+    const it = inter(b, finalBits[k]);
+    if (it / (o.ids.length + c.ids.length - it) >= 0.88) { dup = true; break; }
+  }
+  if (dup) { dupes++; famStats[c.fam].dup = (famStats[c.fam].dup || 0) + 1; continue; }
+  final.push(c); finalBits.push(b);
+  famStats[c.fam].kept++;
+}
+
+// ---------- pick each prompt's Shiny ----------
+// The Shiny is one of the rarest answers, spread out so no single deep cut is the
+// Shiny everywhere. Prompts with the fewest rare candidates choose first.
+const shinyCount = new Map();
+const order = final.map((c, k) => k).sort((a, b) => final[a].ids.length - final[b].ids.length || hash(final[a].text) - hash(final[b].text));
+for (const k of order) {
+  const c = final[k], n = c.ids.length;
+  const K = Math.max(12, Math.round(n * 0.08));
+  // prefer a real species/move/etc. from the bottom quarter over an alternate form
+  const plain = c.ids.slice(Math.floor(n * 0.75)).filter(i => E.list[i].k !== 'f');
+  const pool = plain.length ? plain.slice(-K) : c.ids.slice(n - K);
+  let best = null, bestKey = Infinity;
+  for (const id of pool) {
+    const key = (shinyCount.get(id) || 0) * 1e10 + hash(c.text + '#' + id);
+    if (key < bestKey) { bestKey = key; best = id; }
+  }
+  c.ids = c.ids.filter(i => i !== best).concat(best);
+  shinyCount.set(best, (shinyCount.get(best) || 0) + 1);
+}
+console.log('distinct shinies', shinyCount.size, 'max reuse', Math.max(...shinyCount.values()));
+
+// ---------- output ----------
+const used = new Set(); for (const c of final) for (const i of c.ids) used.add(i);
+// Every entity stays in the lexicon so typed answers are always recognized, even when wrong.
+const ents = E.list.map(e => {
+  const r = [e.k, e.n, e.al.join('|')];
+  if (e.k === 'f') r.push(E.id('p:' + require('./lib/data').speciesByName[e.ref.base.normalize('NFC')].sid));
+  return r;
+});
+// Generation tags (for practice's generation focus), read off the prompt's wording.
+const REGION_GEN = { Kanto: 1, Johto: 2, Hoenn: 3, Sinnoh: 4, Unova: 5, Kalos: 6, Alola: 7, Galar: 8, Hisui: 8, Paldea: 9, Kitakami: 9, Blueberry: 9,
+  'Crown Tundra': 8, 'Isle of Armor': 8, 'Red, Blue': 1, Yellow: 1, 'Gold, Silver': 2, Crystal: 2, Ruby: 3, Sapphire: 3, Emerald: 3, FireRed: 3, LeafGreen: 3,
+  Diamond: 4, Pearl: 4, Platinum: 4, HeartGold: 4, SoulSilver: 4, 'Black & White': 5, 'Black 2': 5, 'X & Y': 6, 'Omega Ruby': 6, 'Sun & Moon': 7, 'Ultra Sun': 7,
+  "Let's Go": 7, 'Sword & Shield': 8, 'Brilliant Diamond': 8, 'Legends: Arceus': 8, 'Scarlet & Violet': 9, 'Game Boy Advance': 3 };
+function genTags(c) {
+  const g = new Set((c.tags || []).filter(t => /^g\d$/.test(t)).map(t => +t[1]));
+  const t = c.text.replace(/\(from before Gen \d\)|before Gen(eration)? \d/g, '');
+  for (const [k, v] of Object.entries(REGION_GEN)) if (t.includes(k)) g.add(v);
+  for (const m of t.matchAll(/Gen(?:eration)?s? ((?:\d(?:,? (?:or |and |to |through )?|[-–])?)+)/g)) {
+    const nums = m[1].match(/\d/g).map(Number);
+    if (/\d (to|through) \d|\d[-–]\d/.test(m[1]) && nums.length === 2) for (let n = nums[0]; n <= nums[1]; n++) g.add(n);
+    else nums.forEach(n => g.add(n));
+  }
+  return [...g].filter(n => n >= 1 && n <= 9).sort().map(n => 'g' + n);
+}
+const CATS = ['types', 'matchups', 'learnsets', 'moves', 'stats', 'pokedex', 'names', 'abilities', 'items', 'world'];
+const FAMS = [...new Set(final.map(c => c.fam))];
+const prompts = final.map(c => {
+  // ease: how many answers are household names (higher = friendlier prompt), capped at 99
+  const ease = Math.min(99, c.ids.filter(i => E.list[i].pop >= 81).length);
+  // ids as base-36, comma separated
+  return [c.text, CATS.indexOf(c.cat), c.hint || '', genTags(c).concat((c.tags || []).filter(t => !/^g\d$/.test(t))).join(','), c.ids.map(i => i.toString(36)).join(','), FAMS.indexOf(c.fam), ease];
+});
+for (const p of prompts) if (p[1] < 0) throw new Error('bad category for ' + p[0]);
+const out = 'window.DITTO=' + JSON.stringify({ v: 1, built: new Date().toISOString().slice(0, 10), cats: CATS, fams: FAMS, e: ents, p: prompts }) + ';\n';
+fs.writeFileSync(path.join(__dirname, '..', 'data.js'), out);
+
+console.log('candidates', cands.length, 'kept', final.length, 'dupes', dupes, 'entities', ents.length, 'bytes', out.length);
+console.table(famStats);
+const byCat = {}; for (const c of final) byCat[c.cat] = (byCat[c.cat] || 0) + 1; console.log(byCat);
+const sizes = final.map(c => c.ids.length).sort((a, b) => a - b);
+console.log('answers: min', sizes[0], 'median', sizes[sizes.length >> 1], 'max', sizes[sizes.length - 1], 'total', sizes.reduce((a, b) => a + b, 0));
+if (REPORT) {
+  const lines = final.map(c => {
+    const n = c.ids.length; const nm = i => E.list[i].n;
+    return `[${c.fam}] ${c.text} (${n})\n   common: ${c.ids.slice(0, 3).map(nm).join(', ')}\n   uncommon: ${c.ids.slice(3, 9).map(nm).join(', ')}…\n   shiny: ${nm(c.ids[n - 1])}`;
+  });
+  fs.writeFileSync(path.join(__dirname, 'cache', 'report.txt'), lines.join('\n'));
+  console.log('wrote cache/report.txt');
+}
